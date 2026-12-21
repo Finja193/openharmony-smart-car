@@ -1,0 +1,16 @@
+static_library("motor_tcp_demo") {
+    sources = [
+        "motor_tcp_demo.c",
+        "robot.c",
+        "wifi_connecter.c",
+    ]
+
+    include_dirs = [
+        ".",
+        "//utils/native/lite/include",
+        "//kernel/liteos_m/kal/cmsis",
+        "//foundation/communication/wifi_lite/interfaces/wifiservice",
+        "//base/iot_hardware/peripheral/interfaces/kits",
+        "//device/soc/hisilicon/hi3861v100/sdk_liteos/include",
+    ]
+}

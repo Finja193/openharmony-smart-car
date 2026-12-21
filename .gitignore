@@ -1,0 +1,10 @@
+# 忽略大文件和临时文件
+*.tmp
+*.log
+out/
+*.o
+*.a
+
+# 这些固件里包含旧 Wi-Fi 密码，不上传
+firmware/Hi3861_wifiiot_app_allinone_wifi_status_oled.bin
+firmware/Hi3861_wifiiot_app_allinone_wifi_status_oled_v2.bin

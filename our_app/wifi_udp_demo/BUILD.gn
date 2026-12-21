@@ -1,0 +1,13 @@
+static_library("wifi_udp_demo") {
+    sources = [
+        "wifi_udp_demo.c",
+        "wifi_connecter.c",
+    ]
+
+    include_dirs = [
+        ".",
+        "//utils/native/lite/include",
+        "//kernel/liteos_m/kal/cmsis",
+        "//foundation/communication/wifi_lite/interfaces/wifiservice",
+    ]
+}

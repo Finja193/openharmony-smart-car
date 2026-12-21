@@ -1,0 +1,11 @@
+static_library("wifi_scan_demo") {
+    sources = [
+        "wifi_scan_demo.c",
+    ]
+
+    include_dirs = [
+        "//utils/native/lite/include",
+        "//kernel/liteos_m/kal/cmsis",
+        "//foundation/communication/wifi_lite/interfaces/wifiservice",
+    ]
+}

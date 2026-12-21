@@ -1,0 +1,16 @@
+#ifndef NET_PARAMS_H
+#define NET_PARAMS_H
+
+// 当前连接的 Wi-Fi
+#define PARAM_HOTSPOT_SSID "YOUR_WIFI_SSID"
+
+#define PARAM_HOTSPOT_PSK  "YOUR_WIFI_PASSWORD"
+
+#define PARAM_HOTSPOT_TYPE WIFI_SEC_TYPE_PSK
+
+// UDP 发送端口
+#define PARAM_UDP_PORT 8888
+
+#endif
+
+

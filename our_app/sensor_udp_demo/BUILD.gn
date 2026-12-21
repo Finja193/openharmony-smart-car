@@ -1,0 +1,22 @@
+static_library("sensor_udp_demo") {
+    sources = [
+        "sensor_udp_demo.c",
+        "wifi_connecter.c",
+        "sht40.c",
+        "bh1750.c",
+    ]
+
+    deps = [
+        "ssd1306:oled_ssd1306",
+    ]
+
+    include_dirs = [
+        ".",
+        "./ssd1306",
+        "//utils/native/lite/include",
+        "//kernel/liteos_m/kal/cmsis",
+        "//foundation/communication/wifi_lite/interfaces/wifiservice",
+        "//base/iot_hardware/peripheral/interfaces/kits",
+        "//device/soc/hisilicon/hi3861v100/sdk_liteos/include",
+    ]
+}

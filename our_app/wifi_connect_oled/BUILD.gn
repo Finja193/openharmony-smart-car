@@ -1,0 +1,20 @@
+static_library("wifi_connect_oled") {
+    sources = [
+        "wifi_connect_oled.c",
+        "wifi_connecter.c",
+    ]
+
+    deps = [
+        "ssd1306:oled_ssd1306",
+    ]
+
+    include_dirs = [
+        ".",
+        "./ssd1306",
+        "//utils/native/lite/include",
+        "//kernel/liteos_m/kal/cmsis",
+        "//foundation/communication/wifi_lite/interfaces/wifiservice",
+        "//base/iot_hardware/peripheral/interfaces/kits",
+        "//device/soc/hisilicon/hi3861v100/sdk_liteos/include",
+    ]
+}
