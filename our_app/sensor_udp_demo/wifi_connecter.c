@@ -73,8 +73,12 @@ int ConnectToHotspot(WifiDeviceConfig* apConfig)
     errCode = ConnectTo(netId);
     printf("ConnectTo(%d): %d\r\n", netId, errCode);
 
-    while (!g_connected) { // wait until connect to AP
+    for (int i = 0; i < 150 && !g_connected; i++) { // wait up to 15s for AP
         osDelay(DELAY_TICKS_10);
+    }
+    if (!g_connected) {
+        printf("[WIFI] connect timeout after 15s, netId=%d\r\n", netId);
+        return -1;
     }
     printf("g_connected: %d\r\n", g_connected);
 

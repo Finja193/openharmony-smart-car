@@ -15,14 +15,14 @@
 
 #include "wifi_connecter.h"
 #include "net_params.h"
-#include "sht40.h"
-#include "bh1750.h"
+#include "aht20.h"
+#include "bmp280.h"
 
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 
 #define I2C_ID        0
-#define I2C_BAUDRATE  (400 * 1000)
+#define I2C_BAUDRATE  (100 * 1000)
 #define GPIO13        13
 #define GPIO14        14
 #define FUNC_SDA      6
@@ -30,8 +30,6 @@
 
 #define USE_OLED      1
 
-// Format a float to string with exactly 1 decimal place.
-// Avoids %f (not reliably supported by liteos printf).
 static void fmt_f1(char *buf, int size, float value)
 {
     const char *sign = "";
@@ -43,12 +41,11 @@ static void fmt_f1(char *buf, int size, float value)
     snprintf(buf, size, "%s%ld.%ld", sign, scaled / 10, scaled % 10);
 }
 
-// Diagnostic: probe known I2C device addresses, print ACK status.
 static void i2c_probe_known(void)
 {
-    unsigned char addrs[] = {0x44, 0x23, 0x3C};
-    const char *names[] = {"SHT40", "BH1750", "OLED "};
-    for (int i = 0; i < 3; i++) {
+    unsigned char addrs[] = {0x38, 0x3C};
+    const char *names[] = {"AHT20", "OLED "};
+    for (int i = 0; i < 2; i++) {
         unsigned char addr8 = (unsigned char)(addrs[i] << 1);
         unsigned char buf = 0;
         unsigned int ret = IoTI2cRead(I2C_ID, addr8, &buf, 1);
@@ -95,12 +92,12 @@ static void oled_show(const char *l1, const char *l2, const char *l3) {}
 #endif
 
 static int send_udp(int fd, unsigned int seq,
-                    const char *tbuf, const char *hbuf, const char *lbuf)
+                    const char *tbuf, const char *hbuf, const char *pbuf)
 {
-    char msg[160] = {0};
+    char msg[192] = {0};
     snprintf(msg, sizeof(msg),
-        "{\"type\":\"sensor\",\"seq\":%u,\"temp\":%s,\"humi\":%s,\"lux\":%s}",
-        seq, tbuf, hbuf, lbuf);
+        "{\"type\":\"sensor\",\"seq\":%u,\"temp\":%s,\"humi\":%s,\"press\":%s}",
+        seq, tbuf, hbuf, pbuf);
 
     struct sockaddr_in target = {0};
     target.sin_family = AF_INET;
@@ -117,22 +114,36 @@ static int send_udp(int fd, unsigned int seq,
     return ret;
 }
 
+static void read_sensors(float *temp, float *humi, float *press)
+{
+    *temp = -999.0f;
+    *humi = -999.0f;
+    *press = -999.0f;
+    if (aht20_read(temp, humi) != 0) {
+        *temp = -999.0f;
+        *humi = -999.0f;
+    }
+    float t2 = -999.0f;
+    if (bmp280_read(&t2, press) != 0) {
+        *press = -999.0f;
+    }
+}
+
 static void sensor_task(void)
 {
-    printf("[APP] sensor_udp_demo start\r\n");
+    printf("[APP] sensor_udp_demo start (AHT20+BMP280)\r\n");
 
     i2c_init();
     i2c_probe_known();
     oled_init();
 
-    oled_show("Sensor Demo", "SHT40+BH1750", "WiFi...");
+    oled_show("Sensor Demo", "AHT20", "WiFi...");
 
-    int sht_init_ok = (sht40_init() == 0);
-    int bh_init_ok  = (bh1750_init() == 0);
-    printf("[APP] SHT40 init=%s, BH1750 init=%s\r\n",
-        sht_init_ok ? "ok" : "FAIL", bh_init_ok ? "ok" : "FAIL");
+    int aht_ok = (aht20_init() == 0);
+    int bmp_ok = (bmp280_init() == 0);
+    printf("[APP] AHT20 init=%s, BMP280 init=%s\r\n",
+           aht_ok ? "ok" : "FAIL", bmp_ok ? "ok" : "FAIL");
 
-    // Connect WiFi
     WifiDeviceConfig apConfig = {0};
     strcpy_s(apConfig.ssid, sizeof(apConfig.ssid), PARAM_HOTSPOT_SSID);
     strcpy_s(apConfig.preSharedKey, sizeof(apConfig.preSharedKey), PARAM_HOTSPOT_PSK);
@@ -146,18 +157,13 @@ static void sensor_task(void)
         unsigned int seq = 0;
         while (1) {
             seq++;
-            float temp = -999.0f, humi = -999.0f, lux = -999.0f;
-            if (sht40_read(&temp, &humi) != 0) {
-                printf("[ERR] SHT40 read failed, seq=%u\r\n", seq);
-            }
-            if (bh1750_read(&lux) != 0) {
-                printf("[ERR] BH1750 read failed, seq=%u\r\n", seq);
-            }
-            char tbuf[16], hbuf[16], lbuf[16];
+            float temp, humi, press;
+            read_sensors(&temp, &humi, &press);
+            char tbuf[16], hbuf[16], pbuf[16];
             fmt_f1(tbuf, sizeof(tbuf), temp);
             fmt_f1(hbuf, sizeof(hbuf), humi);
-            fmt_f1(lbuf, sizeof(lbuf), lux);
-            printf("[SAMPLE] seq=%u temp=%s humi=%s lux=%s\r\n", seq, tbuf, hbuf, lbuf);
+            fmt_f1(pbuf, sizeof(pbuf), press);
+            printf("[SAMPLE] seq=%u temp=%s humi=%s press=%s\r\n", seq, tbuf, hbuf, pbuf);
             char l2[24];
             snprintf(l2, sizeof(l2), "T:%s H:%s", tbuf, hbuf);
             oled_show("No WiFi", l2, "");
@@ -179,32 +185,23 @@ static void sensor_task(void)
     unsigned int seq = 0;
     while (1) {
         seq++;
-        float temp = -999.0f, humi = -999.0f, lux = -999.0f;
+        float temp, humi, press;
+        read_sensors(&temp, &humi, &press);
 
-        if (sht40_read(&temp, &humi) != 0) {
-            printf("[ERR] SHT40 read failed, seq=%u\r\n", seq);
-            temp = -999.0f;
-            humi = -999.0f;
-        }
-        if (bh1750_read(&lux) != 0) {
-            printf("[ERR] BH1750 read failed, seq=%u\r\n", seq);
-            lux = -999.0f;
-        }
-
-        char tbuf[16], hbuf[16], lbuf[16];
+        char tbuf[16], hbuf[16], pbuf[16];
         fmt_f1(tbuf, sizeof(tbuf), temp);
         fmt_f1(hbuf, sizeof(hbuf), humi);
-        fmt_f1(lbuf, sizeof(lbuf), lux);
+        fmt_f1(pbuf, sizeof(pbuf), press);
 
-        printf("[SAMPLE] seq=%u temp=%s humi=%s lux=%s\r\n", seq, tbuf, hbuf, lbuf);
+        printf("[SAMPLE] seq=%u temp=%s humi=%s press=%s\r\n", seq, tbuf, hbuf, pbuf);
 
         if (fd >= 0) {
-            send_udp(fd, seq, tbuf, hbuf, lbuf);
+            send_udp(fd, seq, tbuf, hbuf, pbuf);
         }
 
         char l2[24], l3[24];
         snprintf(l2, sizeof(l2), "T:%sC", tbuf);
-        snprintf(l3, sizeof(l3), "H:%s%%", hbuf);
+        snprintf(l3, sizeof(l3), "H:%s%% P:%s", hbuf, pbuf);
         oled_show("Sensor", l2, l3);
 
         sleep(1);

@@ -2,8 +2,8 @@ static_library("sensor_udp_demo") {
     sources = [
         "sensor_udp_demo.c",
         "wifi_connecter.c",
-        "sht40.c",
-        "bh1750.c",
+        "aht20.c",
+        "bmp280.c",
     ]
 
     deps = [
