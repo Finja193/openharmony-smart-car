@@ -1,0 +1,13 @@
+static_library("hcsr04_demo") {
+    sources = [
+        "main.c",
+    ]
+
+    include_dirs = [
+        "//utils/native/lite/include",
+        "//base/iot_hardware/peripheral/interfaces/kits",
+        "//device/soc/hisilicon/hi3861v100/sdk_liteos/include",
+        "//device/hisilicon/hispark_pegasus/sdk_liteos/include",
+        "//kernel/liteos_m/kal/cmsis",
+    ]
+}

@@ -1,4 +1,4 @@
-static_library("ultrasonic_servo_demo") {
+static_library("servo_demo") {
     sources = [
         "main.c",
     ]
