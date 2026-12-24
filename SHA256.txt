@@ -1,0 +1,5 @@
+ed64c65c155d6ae763db2bb01cd28bb183157ebdf40055fa4adda39ee538bb56  数据采集小车_RK3568_API11_signed.hap
+HAP 大小：1135104 字节
+源文件来源：rk3568_hap/signing/entry-default-signed.hap
+构建日期：2026-12-15
+打包日期：2026-12-24
