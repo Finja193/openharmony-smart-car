@@ -1,0 +1,16 @@
+{
+    "string":  [
+                   {
+                       "name":  "module_desc",
+                       "value":  "Environment perception app for the data collection car"
+                   },
+                   {
+                       "name":  "EntryAbility_desc",
+                       "value":  "Multi-field visualization, prediction and control"
+                   },
+                   {
+                       "name":  "EntryAbility_label",
+                       "value":  "Data Car"
+                   }
+               ]
+}

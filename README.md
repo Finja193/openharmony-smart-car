@@ -1,8 +1,8 @@
 # OpenHarmony 智能小车
 
-基于 HiSpark-Pegasus / Hi3861V100 的 OpenHarmony 智能小车项目。
+基于 HiSpark-Pegasus / Hi3861V100 和 RK3568 的 OpenHarmony 智能小车项目。
 
-## 环境
+## Hi3861 端环境
 
 - 系统：OpenHarmony 1.1.5 LTS
 - 目标板：HiSpark-Pegasus / Hi3861V100
@@ -14,14 +14,42 @@
 ## 仓库结构
 
 ```text
-firmware/   编译好的 .bin 固件
-our_app/    我们自己写的 OpenHarmony 应用代码
+firmware/   编译好的 .bin 固件（Hi3861）和 HAP（RK3568）
+our_app/    Hi3861 端应用代码
+rk3568/     RK3568 端 C++ 数据与显示引擎
+rk3568_hap/ RK3568 端鸿蒙 App 源码
 tools/      电脑端 UDP 接收工具
-docs/       交接文档和工作日志
+docs/       交接文档、工作日志和使用说明
 scripts/    编译辅助脚本
 ```
 
-## 快速使用
+## RK3568 端（鸿蒙 App）
+
+数据采集小车的 RK3568 侧由 C++ 数据引擎和鸿蒙 App 组成，源码分别位于 `rk3568/` 和 `rk3568_hap/`。
+
+- 设备：RK3568，OpenHarmony 4.1.7.5 / KaihongOS 4.1.2.69，API 11
+- 应用：数据采集小车（`com.example.rk3568bridge`，v1.0.0）
+- 已签名安装包：`firmware/rk3568/数据采集小车_RK3568_API11_signed.hap`
+- 使用说明：[docs/RK3568_鸿蒙App使用说明.md](docs/RK3568_鸿蒙App使用说明.md)
+
+### 快速安装
+
+确认 hdc 能识别设备：
+
+```powershell
+hdc list targets
+```
+
+安装并启动：
+
+```powershell
+hdc install -r firmware/rk3568/数据采集小车_RK3568_API11_signed.hap
+hdc shell aa start -b com.example.rk3568bridge -a EntryAbility
+```
+
+该 HAP 使用 OpenHarmony 调试证书签名，签名 profile 与原开发板 UDID 绑定；换板时需重新签名。应用默认使用模拟数据，收到 UDP 8888 的 JSON 帧后会切换到真实数据。
+
+## Hi3861 端快速使用
 
 如果你只想烧录，不需要重新编译：
 
