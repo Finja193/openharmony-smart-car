@@ -30,7 +30,7 @@
 #include "lwip/inet.h"
 
 #define I2C_ID        0
-#define I2C_BAUDRATE  (100 * 1000)
+#define I2C_BAUDRATE  (400 * 1000) // 400kHz：缩短 OLED 全屏刷新的 busy 时间
 #define GPIO13        13
 #define GPIO14        14
 #define FUNC_SDA      6
@@ -195,13 +195,17 @@ static void read_sensors(int aht_ok, int bmp_ok,
 
 static void send_udp(int fd, unsigned int seq,
                      const char *tbuf, const char *hbuf, const char *pbuf,
-                     const char *dbuf, int ir_l, int ir_r, int angle)
+                     const char *dbuf, int ir_l, int ir_r, int angle, int flag)
 {
-    char msg[256] = {0};
+    // 字段与 RK3568 端 FrameMsg 对齐（v/dev/seq/ts/airT/airH/surfT/lux/flag），
+    // 额外附带小车自己的 press/dist/ir_l/ir_r/servo_deg 字段（对方忽略即可）。
+    char msg[288] = {0};
+    unsigned long ts_ms = (unsigned long)(hi_get_us() / 1000UL);
     snprintf(msg, sizeof(msg),
-        "{\"type\":\"sensor\",\"seq\":%u,\"temp\":%s,\"humi\":%s,\"press\":%s,"
-        "\"dist\":%s,\"ir_l\":%d,\"ir_r\":%d,\"servo_deg\":%d}",
-        seq, tbuf, hbuf, pbuf, dbuf, ir_l, ir_r, angle);
+        "{\"v\":1,\"dev\":\"hi3861\",\"seq\":%u,\"ts\":%lu,"
+        "\"airT\":%s,\"airH\":%s,\"surfT\":-999.0,\"lux\":-1,\"flag\":%d,"
+        "\"press\":%s,\"dist\":%s,\"ir_l\":%d,\"ir_r\":%d,\"servo_deg\":%d}",
+        seq, ts_ms, tbuf, hbuf, flag, pbuf, dbuf, ir_l, ir_r, angle);
 
     struct sockaddr_in target = {0};
     target.sin_family = AF_INET;
@@ -293,14 +297,19 @@ static void all_sensors_task(void)
         printf("[SAMPLE] seq=%u angle=%d T=%s H=%s P=%s dist=%s IR_L=%d IR_R=%d\r\n",
                seq, angle, tbuf, hbuf, pbuf, dbuf, (int)l, (int)r);
 
+        int flag = (temp > -100.0f && humi >= 0.0f) ? 1 : 0; // bit0: airT/airH 有效
         if (fd >= 0) {
-            send_udp(fd, seq, tbuf, hbuf, pbuf, dbuf, (int)l, (int)r, angle);
+            send_udp(fd, seq, tbuf, hbuf, pbuf, dbuf, (int)l, (int)r, angle, flag);
         }
 
         char l2[24], l3[24];
         snprintf(l2, sizeof(l2), "T:%s H:%s", tbuf, hbuf);
         snprintf(l3, sizeof(l3), "D:%s A:%d IR%d%d", dbuf, angle, (int)l, (int)r);
         oled_show(fd >= 0 ? "All Sensors" : "No WiFi", l2, l3);
+
+        // 关键：本循环里舵机/超声波/OLED 全是忙等，若不让出 CPU，
+        // 空闲任务饿死 -> 看门狗无人喂 -> 约 30 秒后整机复位。
+        osDelay(1); // 让出 CPU 一个调度周期，喂狗
     }
 }
 
