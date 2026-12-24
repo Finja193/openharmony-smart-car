@@ -1,0 +1,16 @@
+{
+    "string":  [
+                   {
+                       "name":  "module_desc",
+                       "value":  "数据采集小车环境感知应用"
+                   },
+                   {
+                       "name":  "EntryAbility_desc",
+                       "value":  "多物理量场三维可视化、预测与控制"
+                   },
+                   {
+                       "name":  "EntryAbility_label",
+                       "value":  "数据采集小车"
+                   }
+               ]
+}
