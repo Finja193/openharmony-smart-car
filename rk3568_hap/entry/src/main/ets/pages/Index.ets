@@ -8,8 +8,9 @@ const LOG_TAG: string = 'RK3568Bridge';
 
 // ============================================================
 //  环境感知小车 —— 端侧应用
-//   页面：模型 / 小车控制 / 摄像头（预留） / 端侧 AI
+//   页面：模型 / 小车控制 / 地图（超声波/循迹） / 端侧 AI
 //   数据：UDP 8888 收 Hi3861 的 JSON 帧，或模拟数据
+//   地图：用 dist/ir_l/ir_r/servo_deg 构建局部地图；不新增端口
 //   模型：8 个物理量场 → IDW 平滑插值 → 等值线 / 3D 切片 / 多场同屏
 //   控制：TCP 5678 发送 0~4 / q（与 Hi3861 端协议一致）
 // ============================================================
@@ -31,13 +32,27 @@ const FIELD_META: FieldMeta[] = [
   { key: 'absH',   label: '绝对湿度', unit: 'g/m³' }
 ];
 
-const NAV_LABELS: string[] = ['模型', '小车控制', '摄像头', '端侧 AI'];
+const NAV_LABELS: string[] = ['模型', '小车控制', '端侧 AI'];
 
 const GRID_N: number = 5;
 const CELLS: number = 25;
 const DENSE_N: number = 26;
 const FORECAST_STEPS: number = 300;   // 5 分钟（1 帧/秒）
 const CONTOUR_LINES: number = 4;
+const MAP_MAX_CM: number = 300;
+const AI_GRID_RES_CM: number = 15;
+const AI_GRID_W: number = 40;          // x: -300..300 cm
+const AI_GRID_H: number = 20;          // y: 0..300 cm
+const AI_CLEARANCE_CM: number = 20;
+const AI_TARGET_MIN_CM: number = 60;
+const AI_TARGET_MAX_CM: number = 150;
+const AI_LOOKAHEAD_CM: number = 40;
+const AI_FRONT_STOP_CM: number = 35;
+const AI_STALE_MS: number = 1500;
+const AI_CMD_HOLD_MS: number = 300;
+const AI_HEARTBEAT_MS: number = 500;
+const AI_TICK_MS: number = 200;
+const ENV_FEED_MIN_MS: number = 900;
 
 class FrameMsg {
   v: number = 1;
@@ -48,10 +63,15 @@ class FrameMsg {
   airH: number = 0;
   surfT: number = -999;
   lux: number = -1;
-  flag: number = 0;
+  flag: number = 0;         // bit0 SHT40 / bit1 BH1750 / bit2 DS18B20 / bit3 超声波 / bit4 循迹
   // 可选：小车位置（网格坐标 0..4，单位=格）。缺省时按 seq 推算
   x: number = -1;
   z: number = -1;
+  // 可选：地图字段（随现有 UDP 8888 JSON 帧上报）
+  dist: number = -1;       // 超声波距离，cm；<=0 表示无回波
+  ir_l: number = -1;       // 左循迹：0=黑线，1=白，-1=未知
+  ir_r: number = -1;       // 右循迹：0=黑线，1=白，-1=未知
+  servo_deg: number = -1;  // 舵机角度 0..180
 }
 
 class DenseField {
@@ -753,9 +773,13 @@ struct Index {
   @State carIp: string = '192.168.43.100';
   @State carStatus: string = '未连接';
   @State carConnected: boolean = false;
+  @State aiDriveOn: boolean = false;
+  @State aiDriveStatus: string = 'AI 接管：未启动';
 
-  @State camStatus: string = '等待摄像头视频流（预留）';
-  @State camFramesText: string = 'UDP 8899 · 尚未收到帧';
+  // 地图（来自 UDP 8888 帧的可选字段）
+  @State mapSourceText: string = '数据源：等待帧';
+  @State mapInfoText: string = '舵机 --° · 距离 -- cm';
+  @State mapLineText: string = '循迹：--';
 
   @State aiComfort: string = '--';
   @State aiComfortDetail: string = '';
@@ -774,6 +798,7 @@ struct Index {
 
   private gridCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private chartCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private mapCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
 
   private gridVals: number[][] = [];
   private gridHas: boolean[][] = [];
@@ -786,12 +811,31 @@ struct Index {
   private frames: number = 0;
   private lastSeq: number = 0;
   private lostCount: number = 0;
-  private camFrames: number = 0;
   private udp: socket.UDPSocket | null = null;
-  private camUdp: socket.UDPSocket | null = null;
   private tcp: socket.TCPSocket | null = null;
   private simTimer: number = -1;
   private simTick: number = 0;
+  private mapReady: boolean = false;
+  private mapDist: number[] = [];
+  private mapIrL: number = -1;
+  private mapIrR: number = -1;
+  private mapCurAngle: number = -1;
+  private mapCurDist: number = -1;
+  private mapHasData: boolean = false;
+  private mapSourceSim: boolean = true;
+  private lastEnvFeedMs: number = 0;
+  private skippedEnvFrames: number = 0;
+  private aiDriveTimer: number = -1;
+  private mapLastRealMs: number = 0;
+  private mapRealSerial: number = 0;
+  private aiLastPlanSerial: number = -1;
+  private aiLastCmd: string = '';
+  private aiLastCmdAt: number = 0;
+  private aiPathX: number[] = [];
+  private aiPathY: number[] = [];
+  private aiGoalX: number = 0;
+  private aiGoalY: number = 0;
+  private aiPlanCmd: string = '4';
   private ready: boolean = false;
   private eventLog: string[] = [];
   private lastEventFrame: number = -100;
@@ -811,9 +855,13 @@ struct Index {
       this.gridHas.push(has);
       this.series.push([]);
     }
+    this.mapDist = [];
+    for (let i = 0; i <= 180; i++) {
+      this.mapDist.push(-1);
+    }
     this.startUdp();
-    this.startCamUdp();
     this.startSim();
+    this.startAiDriveTimer();
   }
 
   aboutToDisappear(): void {
@@ -821,15 +869,16 @@ struct Index {
       clearInterval(this.simTimer);
       this.simTimer = -1;
     }
+    if (this.aiDriveTimer >= 0) {
+      clearInterval(this.aiDriveTimer);
+      this.aiDriveTimer = -1;
+    }
+    this.aiDriveOn = false;
+    this.aiDriveClearPath();
     if (this.udp !== null) {
       const u = this.udp;
       this.udp = null;
       u.close();
-    }
-    if (this.camUdp !== null) {
-      const c = this.camUdp;
-      this.camUdp = null;
-      c.close();
     }
     if (this.tcp !== null) {
       const t = this.tcp;
@@ -855,27 +904,6 @@ struct Index {
       const err = e as BusinessError;
       this.status = 'UDP 启动失败 ' + String(err.code);
       hilog.error(0x0000, LOG_TAG, 'UDP bind failed code=%{public}d', err.code);
-    }
-  }
-
-  private async startCamUdp(): Promise<void> {
-    try {
-      const udp = socket.constructUDPSocketInstance();
-      this.camUdp = udp;
-      const addr: socket.NetAddress = { address: '0.0.0.0', port: 8899, family: 1 };
-      await udp.bind(addr);
-      udp.on('message', (info: socket.SocketMessageInfo) => {
-        this.camFrames++;
-        const len = info.message.byteLength;
-        this.camStatus = '收到视频帧（' + len + ' 字节）';
-        this.camFramesText = 'UDP 8899 · 累计 ' + this.camFrames + ' 帧 · 最后一帧 ' + len + ' 字节';
-        if (this.camFrames === 1) {
-          hilog.info(0x0000, LOG_TAG, 'camera UDP 8899 first frame len=%{public}d', len);
-        }
-      });
-      hilog.info(0x0000, LOG_TAG, 'camera UDP bind 8899 ok');
-    } catch (e) {
-      this.camStatus = '摄像头端口 8899 不可用（预留）';
     }
   }
 
@@ -922,8 +950,9 @@ struct Index {
       hasTH, hasTH, surfOk, luxOk, surfOk && hasTH,
       hasTH, hasTH, hasTH
     ];
-    // 位置：帧里带 x/z（网格坐标 0..4）就用，否则按 seq 推算格子
-    let cell = f.seq % CELLS;
+    // 位置：帧里带 x/z（网格坐标 0..4）就用，否则按已喂入环境帧数推算格子
+    // 高频地图帧不会把 3D 地图的格子推进得比 1 Hz 环境采样更快
+    let cell = (this.frames + 1) % CELLS;
     if (f.x >= 0 && f.z >= 0) {
       const xi = Math.round(f.x);
       const zi = Math.round(f.z);
@@ -931,7 +960,29 @@ struct Index {
         cell = zi * GRID_N + xi;
       }
     }
-    this.feed(vals, valids, f.seq, cell);
+    this.updateMap(f);
+    const now = Date.now();
+    const isSim = f.dev === 'sim';
+    const hasEnv = typeof f.airT === 'number' && typeof f.airH === 'number';
+    let shouldFeed = false;
+    if (hasEnv) {
+      if (isSim) {
+        shouldFeed = true;
+      } else if (now - this.lastEnvFeedMs >= ENV_FEED_MIN_MS) {
+        shouldFeed = true;
+      }
+    }
+    if (shouldFeed) {
+      this.lastEnvFeedMs = now;
+      this.feed(vals, valids, f.seq, cell);
+    } else {
+      if (!isSim) {
+        this.skippedEnvFrames++;
+      }
+      if (this.pageIdx === 1 && this.mapReady) {
+        this.drawMap();
+      }
+    }
   }
 
   private feed(vals: number[], valids: boolean[], seq: number, cell: number): void {
@@ -953,8 +1004,15 @@ struct Index {
     }
     this.frames++;
     if (this.lastSeq > 0 && seq > this.lastSeq + 1) {
-      this.lostCount += (seq - this.lastSeq - 1);
+      let gap = seq - this.lastSeq - 1;
+      if (this.skippedEnvFrames > 0) {
+        const skipped = Math.min(gap, this.skippedEnvFrames);
+        gap -= skipped;
+        this.skippedEnvFrames -= skipped;
+      }
+      this.lostCount += gap;
     }
+    this.skippedEnvFrames = 0;
     if (seq > this.lastSeq) {
       this.lastSeq = seq;
     }
@@ -963,6 +1021,409 @@ struct Index {
       hilog.info(0x0000, LOG_TAG, 'frames=%{public}d seq=%{public}d', this.frames, seq);
     }
     this.redraw();
+  }
+
+  // ---------------- 地图：超声波/循迹 ----------------
+
+  private mapLineDesc(l: number, r: number): string {
+    if (l === 0 && r === 0) {
+      return '双黑（可能压线）';
+    }
+    if (l === 0 && r === 1) {
+      return '左黑右白（线偏左）';
+    }
+    if (l === 1 && r === 0) {
+      return '左白右黑（线偏右）';
+    }
+    if (l === 1 && r === 1) {
+      return '双白（未检测到线）';
+    }
+    return '--';
+  }
+
+  private resetMapState(): void {
+    for (let i = 0; i < this.mapDist.length; i++) {
+      this.mapDist[i] = -1;
+    }
+    this.mapHasData = false;
+    this.mapIrL = -1;
+    this.mapIrR = -1;
+    this.mapCurAngle = -1;
+    this.mapCurDist = -1;
+    this.mapLineText = '循迹：--';
+  }
+
+  private clearMap(): void {
+    if (this.aiDriveOn) {
+      this.aiDriveStop('AI 停止：地图已清空', true);
+    }
+    this.resetMapState();
+    this.mapInfoText = '舵机 --° · 距离 -- cm';
+    this.mapSourceText = this.simOn ? '数据源：模拟采样' : '地图数据：等待新帧';
+    this.redraw();
+  }
+
+  private updateMap(f: FrameMsg): void {
+    const hasDist = typeof f.dist === 'number';
+    const hasIr = typeof f.ir_l === 'number' && typeof f.ir_r === 'number';
+    if (!hasDist && !hasIr) {
+      // 旧版小车帧没有地图字段：清空，避免遗留模拟数据冒充实时数据
+      this.resetMapState();
+      this.mapSourceText = '数据源：当前帧无地图字段';
+      this.mapInfoText = '等待小车端上报 dist / ir_l / ir_r / servo_deg';
+      return;
+    }
+    const sim = f.dev === 'sim';
+    if (sim !== this.mapSourceSim) {
+      this.resetMapState();
+      this.mapSourceSim = sim;
+    }
+    this.mapSourceText = sim ? '数据源：模拟采样' : '数据源：UDP 8888 实时';
+    if (hasDist) {
+      let angle = 90;
+      if (typeof f.servo_deg === 'number' && f.servo_deg >= 0 && f.servo_deg <= 180) {
+        angle = Math.round(f.servo_deg);
+      }
+      this.mapCurAngle = angle;
+      const dist = f.dist;
+      if (dist > 0) {
+        this.mapDist[angle] = dist;
+        this.mapCurDist = dist;
+        this.mapInfoText = '舵机 ' + angle + '° · 距离 ' + dist.toFixed(1) + ' cm';
+        this.mapHasData = true;
+      } else {
+        this.mapDist[angle] = -1;
+        this.mapCurDist = -1;
+        this.mapInfoText = '舵机 ' + angle + '° · 无回波';
+      }
+    } else {
+      this.mapCurAngle = -1;
+      this.mapCurDist = -1;
+      this.mapInfoText = '等待小车端上报 dist / servo_deg';
+    }
+    if (hasIr) {
+      const l = f.ir_l;
+      const r = f.ir_r;
+      if ((l === 0 || l === 1) && (r === 0 || r === 1)) {
+        this.mapIrL = l;
+        this.mapIrR = r;
+        this.mapLineText = '循迹：' + this.mapLineDesc(l, r);
+        this.mapHasData = true;
+      } else {
+        this.mapIrL = -1;
+        this.mapIrR = -1;
+        this.mapLineText = '循迹：--';
+      }
+    } else {
+      this.mapIrL = -1;
+      this.mapIrR = -1;
+      this.mapLineText = '循迹：--';
+    }
+    if (!sim && hasDist) {
+      this.mapLastRealMs = Date.now();
+      this.mapRealSerial++;
+    }
+  }
+
+  private mapPointColor(dist: number): string {
+    let t = dist / MAP_MAX_CM;
+    if (t < 0) {
+      t = 0;
+    }
+    if (t > 1) {
+      t = 1;
+    }
+    const r = Math.round(255 + (77 - 255) * t);
+    const g = Math.round(107 + (163 - 107) * t);
+    const b = Math.round(94 + (255 - 94) * t);
+    return 'rgb(' + r + ',' + g + ',' + b + ')';
+  }
+
+  private drawIrDot(ctx: CanvasRenderingContext2D, x: number, y: number, value: number, label: string): void {
+    ctx.beginPath();
+    ctx.arc(x, y, 7, 0, 2 * Math.PI);
+    if (value === 0) {
+      ctx.fillStyle = '#0b0e13';
+    } else if (value === 1) {
+      ctx.fillStyle = '#e6edf5';
+    } else {
+      ctx.fillStyle = '#3a4553';
+    }
+    ctx.fill();
+    ctx.strokeStyle = '#6e7b8c';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#9db4d0';
+    ctx.font = '10px sans-serif';
+    ctx.fillText(label, x - 5, y + 20);
+  }
+
+  private drawMap(): void {
+    const ctx = this.mapCtx;
+    const W = ctx.width;
+    const H = ctx.height;
+    if (W <= 0 || H <= 0 || this.mapDist.length < 181) {
+      return;
+    }
+    const cx = W / 2;
+    const oy = H * 0.82;
+    const R = Math.min(W * 0.42, H * 0.72);
+    if (R <= 0) {
+      return;
+    }
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#0b0e13';
+    ctx.fillRect(0, 0, W, H);
+
+    // 半透明半圆底图
+    ctx.beginPath();
+    ctx.arc(cx, oy, R, Math.PI, 2 * Math.PI);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(16, 31, 49, 0.82)';
+    ctx.fill();
+
+    // 细网格：25 cm 距离环 + 15° 方向线
+    for (let cm = 25; cm <= MAP_MAX_CM; cm += 25) {
+      const rr = R * cm / MAP_MAX_CM;
+      const major = cm % 100 === 0;
+      ctx.strokeStyle = major ? '#30445c' : '#1d2b3e';
+      ctx.lineWidth = major ? 1.4 : 1;
+      ctx.beginPath();
+      ctx.arc(cx, oy, rr, Math.PI, 2 * Math.PI);
+      ctx.stroke();
+    }
+    for (let deg = 0; deg <= 180; deg += 15) {
+      const rad = deg * Math.PI / 180;
+      ctx.strokeStyle = deg % 30 === 0 ? '#24364b' : '#172436';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, oy);
+      ctx.lineTo(cx - R * Math.cos(rad), oy - R * Math.sin(rad));
+      ctx.stroke();
+    }
+
+    // 收集当前已有回波的方向
+    const sampleAngles: number[] = [];
+    const sampleDists: number[] = [];
+    for (let deg = 0; deg <= 180; deg++) {
+      const d = this.mapDist[deg];
+      if (d > 0) {
+        sampleAngles.push(deg);
+        sampleDists.push(d);
+      }
+    }
+
+    // 连续采样段：填充可通行区域并描出障碍轮廓
+    let runStart = 0;
+    while (runStart < sampleAngles.length) {
+      let runEnd = runStart;
+      while (runEnd + 1 < sampleAngles.length
+        && sampleAngles[runEnd + 1] - sampleAngles[runEnd] <= 40) {
+        runEnd++;
+      }
+      if (runEnd > runStart) {
+        ctx.beginPath();
+        ctx.moveTo(cx, oy);
+        for (let k = runStart; k < runEnd; k++) {
+          const a0 = sampleAngles[k];
+          const a1 = sampleAngles[k + 1];
+          const d0 = sampleDists[k];
+          const d1 = sampleDists[k + 1];
+          const startA = (k === runStart) ? a0 : a0 + 1;
+          for (let a = startA; a <= a1; a++) {
+            const ratio = (a - a0) / (a1 - a0);
+            const d = d0 + (d1 - d0) * ratio;
+            const rr = Math.min(d, MAP_MAX_CM) * R / MAP_MAX_CM;
+            const rad = a * Math.PI / 180;
+            ctx.lineTo(cx - rr * Math.cos(rad), oy - rr * Math.sin(rad));
+          }
+        }
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(48, 112, 182, 0.30)';
+        ctx.fill();
+
+        ctx.beginPath();
+        let first = true;
+        for (let k = runStart; k < runEnd; k++) {
+          const a0 = sampleAngles[k];
+          const a1 = sampleAngles[k + 1];
+          const d0 = sampleDists[k];
+          const d1 = sampleDists[k + 1];
+          const startA = (k === runStart) ? a0 : a0 + 1;
+          for (let a = startA; a <= a1; a++) {
+            const ratio = (a - a0) / (a1 - a0);
+            const d = d0 + (d1 - d0) * ratio;
+            const rr = Math.min(d, MAP_MAX_CM) * R / MAP_MAX_CM;
+            const rad = a * Math.PI / 180;
+            const px = cx - rr * Math.cos(rad);
+            const py = oy - rr * Math.sin(rad);
+            if (first) {
+              ctx.moveTo(px, py);
+              first = false;
+            } else {
+              ctx.lineTo(px, py);
+            }
+          }
+        }
+        ctx.strokeStyle = 'rgba(90, 167, 255, 0.18)';
+        ctx.lineWidth = 8;
+        ctx.stroke();
+        ctx.strokeStyle = '#80c1ff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      runStart = runEnd + 1;
+    }
+
+    // 每个实测方向的回波点
+    for (let i = 0; i < sampleAngles.length; i++) {
+      const a = sampleAngles[i];
+      const d = sampleDists[i];
+      const rr = Math.min(d, MAP_MAX_CM) * R / MAP_MAX_CM;
+      const rad = a * Math.PI / 180;
+      const px = cx - rr * Math.cos(rad);
+      const py = oy - rr * Math.sin(rad);
+      ctx.fillStyle = this.mapPointColor(d);
+      ctx.beginPath();
+      ctx.arc(px, py, 3.5, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+
+    // 外圈刻度 + 角度文字
+    ctx.strokeStyle = '#3a4c64';
+    ctx.lineWidth = 1;
+    for (let deg = 0; deg <= 180; deg += 5) {
+      const rad = deg * Math.PI / 180;
+      const len = deg % 30 === 0 ? 11 : (deg % 15 === 0 ? 7 : 4);
+      ctx.beginPath();
+      ctx.moveTo(cx - R * Math.cos(rad), oy - R * Math.sin(rad));
+      ctx.lineTo(cx - (R + len) * Math.cos(rad), oy - (R + len) * Math.sin(rad));
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#8ea8c7';
+    ctx.font = '10px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let deg = 0; deg <= 180; deg += 30) {
+      const rad = deg * Math.PI / 180;
+      const lr = R + 18;
+      let label = deg + '°';
+      if (deg === 0) {
+        label = '左 0°';
+      } else if (deg === 90) {
+        label = '前 90°';
+      } else if (deg === 180) {
+        label = '右 180°';
+      }
+      ctx.fillText(label, cx - lr * Math.cos(rad), oy - lr * Math.sin(rad));
+    }
+
+    // 距离环标注
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#7d92ad';
+    for (let cm = 100; cm <= MAP_MAX_CM; cm += 100) {
+      const rr = R * cm / MAP_MAX_CM;
+      ctx.fillText((cm / 100).toFixed(0) + ' m', cx + 7, oy - rr + 11);
+    }
+
+    // 当前扫描方向：半透明扇区 + 虚线 + 白圈
+    if (this.mapCurAngle >= 0) {
+      const angle = this.mapCurAngle;
+      const ca = angle * Math.PI / 180;
+      const beamR = this.mapCurDist > 0
+        ? R * Math.min(this.mapCurDist, MAP_MAX_CM) / MAP_MAX_CM
+        : R;
+      let angleLo = angle - 2.5;
+      let angleHi = angle + 2.5;
+      if (angleLo < 0) {
+        angleLo = 0;
+      }
+      if (angleHi > 180) {
+        angleHi = 180;
+      }
+      const lo = angleLo * Math.PI / 180;
+      const hi = angleHi * Math.PI / 180;
+      ctx.beginPath();
+      ctx.moveTo(cx, oy);
+      ctx.lineTo(cx - beamR * Math.cos(lo), oy - beamR * Math.sin(lo));
+      ctx.lineTo(cx - beamR * Math.cos(hi), oy - beamR * Math.sin(hi));
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(77, 163, 255, 0.16)';
+      ctx.fill();
+
+      ctx.strokeStyle = '#4da3ff';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(cx, oy);
+      ctx.lineTo(cx - R * Math.cos(ca), oy - R * Math.sin(ca));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (this.mapCurDist > 0) {
+        const cr = R * Math.min(this.mapCurDist, MAP_MAX_CM) / MAP_MAX_CM;
+        const px = cx - cr * Math.cos(ca);
+        const py = oy - cr * Math.sin(ca);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(px, py, 7, 0, 2 * Math.PI);
+        ctx.stroke();
+        ctx.lineWidth = 1;
+      }
+    }
+
+    // AI 规划的局部路径（绿色）与目标点
+    if (this.aiPathX.length > 0) {
+      const pxScale = R / MAP_MAX_CM;
+      ctx.beginPath();
+      ctx.moveTo(cx, oy);
+      for (let i = 0; i < this.aiPathX.length; i++) {
+        ctx.lineTo(cx + this.aiPathX[i] * pxScale, oy - this.aiPathY[i] * pxScale);
+      }
+      ctx.strokeStyle = 'rgba(77, 255, 190, 0.20)';
+      ctx.lineWidth = 8;
+      ctx.stroke();
+      ctx.strokeStyle = '#4dffbe';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      const gx = cx + this.aiGoalX * pxScale;
+      const gy = oy - this.aiGoalY * pxScale;
+      ctx.strokeStyle = '#4dffbe';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 6, 0, 2 * Math.PI);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(gx - 10, gy);
+      ctx.lineTo(gx + 10, gy);
+      ctx.moveTo(gx, gy - 10);
+      ctx.lineTo(gx, gy + 10);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    // 小车车头（地图原点，朝前=上）与左右循迹点
+    ctx.fillStyle = '#2f6df6';
+    ctx.beginPath();
+    ctx.moveTo(cx, oy - 14);
+    ctx.lineTo(cx - 11, oy + 10);
+    ctx.lineTo(cx, oy + 4);
+    ctx.lineTo(cx + 11, oy + 10);
+    ctx.closePath();
+    ctx.fill();
+    this.drawIrDot(ctx, cx - 34, oy + 30, this.mapIrL, '左循迹');
+    this.drawIrDot(ctx, cx + 34, oy + 30, this.mapIrR, '右循迹');
+
+    if (sampleAngles.length === 0) {
+      ctx.fillStyle = '#8ea8c7';
+      ctx.font = '12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('等待地图数据：dist / ir_l / ir_r / servo_deg', cx, Math.max(24, oy - R * 0.5));
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+    }
   }
 
   private startSim(): void {
@@ -992,7 +1453,16 @@ struct Index {
         + 1.0 * Math.cos(row * 0.5) + 2.5 * Math.sin(t / 50.0);
       f.lux = 400.0 + 60.0 * Math.sin(col * 0.9 + tt * 0.05)
         + 25.0 * Math.cos(row * 0.7) + 40.0 * Math.sin(t / 80.0);
-      f.flag = 1 | 2 | 4;
+      // 地图模拟采样：15° 步进、13 个方向覆盖 0..180°（每帧一个角度）
+      const ang = (t % 13) * 15;
+      const rad = ang * Math.PI / 180;
+      const dist = 120.0 + 80.0 * Math.cos(rad) + 20.0 * Math.sin(t / 9.0);
+      f.dist = Math.max(20.0, Math.min(295.0, dist));
+      f.servo_deg = ang;
+      const irPhase = t % 6;
+      f.ir_l = (irPhase === 0 || irPhase === 1 || irPhase === 5) ? 0 : 1;
+      f.ir_r = (irPhase === 0 || irPhase === 3 || irPhase === 5) ? 0 : 1;
+      f.flag = 1 | 2 | 4 | 8 | 16;
       this.processFrame(f);
     }, 1000);
   }
@@ -1015,6 +1485,9 @@ struct Index {
         this.carStatus = '小车在线 · ' + this.carIp;
       });
       tcp.on('close', () => {
+        if (this.aiDriveOn) {
+          this.aiDriveStop('AI 停止：TCP 连接断开', false);
+        }
         this.carConnected = false;
         this.carStatus = '连接已断开';
       });
@@ -1030,6 +1503,9 @@ struct Index {
   }
 
   private disconnectCar(): void {
+    if (this.aiDriveOn) {
+      this.aiDriveStop('AI 停止：主动断开', false);
+    }
     if (this.tcp !== null) {
       const t = this.tcp;
       this.tcp = null;
@@ -1039,17 +1515,43 @@ struct Index {
     this.carStatus = '未连接';
   }
 
+  private sendCarRaw(cmd: string, fromAi: boolean): boolean {
+    if (!this.carConnected || this.tcp === null) {
+      if (!fromAi) {
+        this.carStatus = '请先连接小车';
+      }
+      return false;
+    }
+    const tcp = this.tcp;
+    const opts: socket.TCPSendOptions = { data: cmd };
+    tcp.send(opts).then(() => {
+      if (!fromAi) {
+        this.carStatus = '已发送 ' + cmd + ' · ' + this.cmdName(cmd);
+      }
+    }).catch((err: BusinessError) => {
+      if (fromAi) {
+        this.aiDriveOn = false;
+        this.aiDriveClearPath();
+        this.aiDriveStatus = 'AI 停止：命令发送失败';
+        if (this.pageIdx === 1 && this.mapReady) {
+          this.drawMap();
+        }
+      } else {
+        this.carStatus = '发送失败 code=' + String(err.code);
+      }
+    });
+    return true;
+  }
+
   private carCmd(cmd: string): void {
+    if (this.aiDriveOn && cmd !== 'q') {
+      this.aiDriveStop('AI 退出：手动接管', false);
+    }
     if (!this.carConnected || this.tcp === null) {
       this.carStatus = '请先连接小车';
       return;
     }
-    const opts: socket.TCPSendOptions = { data: cmd };
-    this.tcp.send(opts).then(() => {
-      this.carStatus = '已发送 ' + cmd + ' · ' + this.cmdName(cmd);
-    }).catch((err: BusinessError) => {
-      this.carStatus = '发送失败 code=' + String(err.code);
-    });
+    this.sendCarRaw(cmd, false);
   }
 
   private cmdName(cmd: string): string {
@@ -1074,10 +1576,447 @@ struct Index {
     return '';
   }
 
+  // ---------------- AI 接管：局部 A* 规划 + 避障规则 ----------------
+
+  private startAiDriveTimer(): void {
+    if (this.aiDriveTimer >= 0) {
+      return;
+    }
+    this.aiDriveTimer = setInterval(() => {
+      this.aiDriveTick();
+    }, AI_TICK_MS);
+  }
+
+  private aiDriveClearPath(): void {
+    this.aiPathX = [];
+    this.aiPathY = [];
+    this.aiGoalX = 0;
+    this.aiGoalY = 0;
+    this.aiPlanCmd = '4';
+  }
+
+  private aiDrivePause(reason: string): void {
+    this.aiDriveClearPath();
+    this.aiDriveStatus = reason;
+    if (this.pageIdx === 1 && this.mapReady) {
+      this.drawMap();
+    }
+  }
+
+  private aiDriveStart(): void {
+    if (this.aiDriveOn) {
+      return;
+    }
+    if (!this.carConnected || this.tcp === null) {
+      this.aiDriveStatus = 'AI 未启动：请先连接小车 TCP';
+      return;
+    }
+    if (this.simOn) {
+      this.aiDriveStatus = 'AI 未启动：当前为模拟数据，需实时地图帧';
+      return;
+    }
+    const now = Date.now();
+    if (this.mapLastRealMs <= 0 || now - this.mapLastRealMs > AI_STALE_MS) {
+      this.aiDriveStatus = 'AI 未启动：等待实时地图字段';
+      return;
+    }
+    this.aiDriveOn = true;
+    this.aiDriveClearPath();
+    this.aiLastPlanSerial = -1;
+    this.aiLastCmd = '4';
+    this.aiLastCmdAt = now;
+    this.aiDriveStatus = 'AI 接管中：启动…';
+    this.sendCarRaw('4', true);
+    hilog.info(0x0000, LOG_TAG, 'ai drive start');
+  }
+
+  private aiDriveStop(reason: string, sendStop: boolean): void {
+    const wasOn = this.aiDriveOn;
+    this.aiDriveOn = false;
+    this.aiDriveClearPath();
+    this.aiLastCmd = '';
+    if (sendStop) {
+      this.aiLastCmd = '4';
+      this.aiLastCmdAt = Date.now();
+      this.sendCarRaw('4', true);
+    }
+    if (wasOn || reason.length > 0) {
+      this.aiDriveStatus = reason;
+    }
+    if (this.pageIdx === 1 && this.mapReady) {
+      this.drawMap();
+    }
+    if (wasOn) {
+      hilog.info(0x0000, LOG_TAG, 'ai drive stop');
+    }
+  }
+
+  private aiDriveDenseScan(): number[] {
+    const dense: number[] = [];
+    for (let i = 0; i <= 180; i++) {
+      dense.push(-1);
+    }
+    const angles: number[] = [];
+    const dists: number[] = [];
+    for (let deg = 0; deg <= 180; deg++) {
+      const d = this.mapDist[deg];
+      if (d > 0) {
+        angles.push(deg);
+        dists.push(d);
+      }
+    }
+    for (let i = 0; i < angles.length; i++) {
+      dense[angles[i]] = dists[i];
+      if (i + 1 < angles.length && angles[i + 1] - angles[i] <= 40) {
+        const a0 = angles[i];
+        const a1 = angles[i + 1];
+        const d0 = dists[i];
+        const d1 = dists[i + 1];
+        for (let a = a0 + 1; a < a1; a++) {
+          dense[a] = d0 + (d1 - d0) * ((a - a0) / (a1 - a0));
+        }
+      }
+    }
+    return dense;
+  }
+
+  private aiDriveCellX(ix: number): number {
+    return -AI_GRID_RES_CM * AI_GRID_W / 2 + (ix + 0.5) * AI_GRID_RES_CM;
+  }
+
+  private aiDriveCellY(iy: number): number {
+    return (iy + 0.5) * AI_GRID_RES_CM;
+  }
+
+  private aiDriveBuildGrid(dense: number[]): number[] {
+    const grid: number[] = [];
+    for (let iy = 0; iy < AI_GRID_H; iy++) {
+      const y = this.aiDriveCellY(iy);
+      for (let ix = 0; ix < AI_GRID_W; ix++) {
+        const x = this.aiDriveCellX(ix);
+        const r = Math.sqrt(x * x + y * y);
+        if (r > MAP_MAX_CM) {
+          grid.push(0);
+          continue;
+        }
+        let deg = Math.atan2(y, -x) * 180 / Math.PI;
+        if (deg < 0) {
+          deg = 0;
+        }
+        if (deg > 180) {
+          deg = 180;
+        }
+        const di = Math.round(deg);
+        const lim = dense[di];
+        if (lim > 0 && r <= lim - AI_CLEARANCE_CM) {
+          grid.push(1);
+        } else {
+          grid.push(0);
+        }
+      }
+    }
+    return grid;
+  }
+
+  private aiDriveNearestFreeCell(grid: number[], x: number, y: number, radiusCm: number): number {
+    let best = -1;
+    let bestD2 = radiusCm * radiusCm + 1;
+    for (let iy = 0; iy < AI_GRID_H; iy++) {
+      for (let ix = 0; ix < AI_GRID_W; ix++) {
+        const idx = iy * AI_GRID_W + ix;
+        if (grid[idx] !== 1) {
+          continue;
+        }
+        const cx = this.aiDriveCellX(ix);
+        const cy = this.aiDriveCellY(iy);
+        const dx = cx - x;
+        const dy = cy - y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          best = idx;
+        }
+      }
+    }
+    return best;
+  }
+
+  private aiDriveTarget(dense: number[]): number[] {
+    let bestScore = -1e9;
+    let bestDeg = -1;
+    let bestDist = 0;
+    for (let deg = 30; deg <= 150; deg++) {
+      const d = dense[deg];
+      if (d <= 0) {
+        continue;
+      }
+      const free = d - AI_CLEARANCE_CM;
+      if (free < AI_TARGET_MIN_CM) {
+        continue;
+      }
+      const td = Math.min(free, AI_TARGET_MAX_CM);
+      const score = td - Math.abs(deg - 90) * 0.35;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDeg = deg;
+        bestDist = td;
+      }
+    }
+    if (bestDeg < 0) {
+      return [];
+    }
+    const rad = bestDeg * Math.PI / 180;
+    return [bestDeg, bestDist, -bestDist * Math.cos(rad), bestDist * Math.sin(rad)];
+  }
+
+  private aiDriveFindPath(grid: number[], start: number, goal: number): number[] {
+    const total = AI_GRID_W * AI_GRID_H;
+    const g: number[] = [];
+    const parent: number[] = [];
+    const closed: boolean[] = [];
+    for (let i = 0; i < total; i++) {
+      g.push(1e9);
+      parent.push(-1);
+      closed.push(false);
+    }
+    if (grid[start] !== 1 || grid[goal] !== 1) {
+      return [];
+    }
+    g[start] = 0;
+    const open: number[] = [start];
+    const goalX = goal % AI_GRID_W;
+    const goalY = Math.floor(goal / AI_GRID_W);
+    const dirX: number[] = [-1, 0, 1, -1, 1, -1, 0, 1];
+    const dirY: number[] = [-1, -1, -1, 0, 0, 1, 1, 1];
+    while (open.length > 0) {
+      let bestIdx = 0;
+      let bestF = 1e18;
+      for (let i = 0; i < open.length; i++) {
+        const node = open[i];
+        const nx = node % AI_GRID_W;
+        const ny = Math.floor(node / AI_GRID_W);
+        const hx = nx - goalX;
+        const hy = ny - goalY;
+        const f = g[node] + Math.sqrt(hx * hx + hy * hy) * AI_GRID_RES_CM;
+        if (f < bestF) {
+          bestF = f;
+          bestIdx = i;
+        }
+      }
+      const cur = open[bestIdx];
+      open.splice(bestIdx, 1);
+      if (cur === goal) {
+        const path: number[] = [];
+        let p = cur;
+        while (p >= 0) {
+          path.push(p);
+          p = parent[p];
+        }
+        path.reverse();
+        return path;
+      }
+      if (closed[cur]) {
+        continue;
+      }
+      closed[cur] = true;
+      const cx = cur % AI_GRID_W;
+      const cy = Math.floor(cur / AI_GRID_W);
+      for (let k = 0; k < 8; k++) {
+        const nx = cx + dirX[k];
+        const ny = cy + dirY[k];
+        if (nx < 0 || nx >= AI_GRID_W || ny < 0 || ny >= AI_GRID_H) {
+          continue;
+        }
+        const ni = ny * AI_GRID_W + nx;
+        if (grid[ni] !== 1 || closed[ni]) {
+          continue;
+        }
+        if (dirX[k] !== 0 && dirY[k] !== 0) {
+          if (grid[cy * AI_GRID_W + nx] !== 1 || grid[ny * AI_GRID_W + cx] !== 1) {
+            continue;
+          }
+        }
+        const step = (dirX[k] !== 0 && dirY[k] !== 0)
+          ? AI_GRID_RES_CM * 1.41421356 : AI_GRID_RES_CM;
+        const ng = g[cur] + step;
+        if (ng < g[ni]) {
+          g[ni] = ng;
+          parent[ni] = cur;
+          if (open.indexOf(ni) < 0) {
+            open.push(ni);
+          }
+        }
+      }
+    }
+    return [];
+  }
+
+  private aiDriveCommandForPath(xs: number[], ys: number[]): string {
+    if (xs.length < 2) {
+      return '4';
+    }
+    let lookX = 0;
+    let lookY = 0;
+    let found = false;
+    for (let i = 0; i < xs.length; i++) {
+      const r = Math.sqrt(xs[i] * xs[i] + ys[i] * ys[i]);
+      if (r >= AI_LOOKAHEAD_CM) {
+        lookX = xs[i];
+        lookY = ys[i];
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      lookX = xs[xs.length - 1];
+      lookY = ys[ys.length - 1];
+    }
+    const heading = Math.atan2(lookX, lookY) * 180 / Math.PI;
+    if (heading < -25) {
+      return '2';
+    }
+    if (heading > 25) {
+      return '3';
+    }
+    return '0';
+  }
+
+  private aiDrivePlan(): void {
+    const dense = this.aiDriveDenseScan();
+    let known = 0;
+    for (let i = 0; i <= 180; i++) {
+      if (dense[i] > 0) {
+        known++;
+      }
+    }
+    if (known < 46) {
+      this.aiDrivePause('AI 暂停：地图覆盖不足');
+      return;
+    }
+    const grid = this.aiDriveBuildGrid(dense);
+    const start = this.aiDriveNearestFreeCell(grid, 0, 0, 30);
+    if (start < 0) {
+      this.aiDrivePause('AI 暂停：车辆周围空间不足');
+      return;
+    }
+    const target = this.aiDriveTarget(dense);
+    if (target.length < 4) {
+      this.aiDrivePause('AI 暂停：前方无安全目标');
+      return;
+    }
+    const targetDeg = target[0];
+    const targetDist = target[1];
+    const goal = this.aiDriveNearestFreeCell(grid, target[2], target[3], 45);
+    if (goal < 0) {
+      this.aiDrivePause('AI 暂停：目标不可达');
+      return;
+    }
+    if (goal === start) {
+      this.aiDrivePause('AI 暂停：目标过近');
+      return;
+    }
+    const path = this.aiDriveFindPath(grid, start, goal);
+    if (path.length < 2) {
+      this.aiDrivePause('AI 暂停：找不到安全路径');
+      return;
+    }
+    let frontMin = 1e9;
+    let frontOk = true;
+    for (let deg = 75; deg <= 105; deg++) {
+      const d = dense[deg];
+      if (d <= 0) {
+        frontOk = false;
+        break;
+      }
+      if (d < frontMin) {
+        frontMin = d;
+      }
+    }
+    if (!frontOk || frontMin < AI_FRONT_STOP_CM) {
+      this.aiDrivePause('AI 暂停：前方空间不足');
+      return;
+    }
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < path.length; i++) {
+      const idx = path[i];
+      const ix = idx % AI_GRID_W;
+      const iy = Math.floor(idx / AI_GRID_W);
+      xs.push(this.aiDriveCellX(ix));
+      ys.push(this.aiDriveCellY(iy));
+    }
+    const cmd = this.aiDriveCommandForPath(xs, ys);
+    if (cmd === '4') {
+      this.aiDrivePause('AI 暂停：无可执行方向');
+      return;
+    }
+    let pathLen = 0;
+    for (let i = 1; i < xs.length; i++) {
+      const dx = xs[i] - xs[i - 1];
+      const dy = ys[i] - ys[i - 1];
+      pathLen += Math.sqrt(dx * dx + dy * dy);
+    }
+    this.aiPathX = xs;
+    this.aiPathY = ys;
+    this.aiGoalX = xs[xs.length - 1];
+    this.aiGoalY = ys[ys.length - 1];
+    this.aiPlanCmd = cmd;
+    this.aiDriveStatus = 'AI接管中：' + this.cmdName(cmd) + ' · 目标 '
+      + targetDeg + '°/' + Math.round(targetDist) + 'cm · A* ' + Math.round(pathLen) + 'cm';
+    if (this.pageIdx === 1 && this.mapReady) {
+      this.drawMap();
+    }
+  }
+
+  private aiDriveTick(): void {
+    if (!this.aiDriveOn) {
+      return;
+    }
+    if (!this.carConnected || this.tcp === null) {
+      this.aiDriveStop('AI 停止：TCP 未连接', false);
+      return;
+    }
+    if (this.simOn) {
+      this.aiDriveStop('AI 停止：切换到模拟数据', true);
+      return;
+    }
+    const now = Date.now();
+    if (this.mapLastRealMs <= 0 || now - this.mapLastRealMs > AI_STALE_MS) {
+      this.aiDriveStop('AI 停止：实时地图字段超时', true);
+      return;
+    }
+    if (this.aiLastPlanSerial !== this.mapRealSerial) {
+      this.aiDrivePlan();
+      this.aiLastPlanSerial = this.mapRealSerial;
+    }
+    let desired = this.aiPlanCmd;
+    if (this.aiPathX.length === 0) {
+      desired = '4';
+    }
+    const canChange = desired !== this.aiLastCmd
+      && (desired === '4' || this.aiLastCmd === '4' || this.aiLastCmd === ''
+        || now - this.aiLastCmdAt >= AI_CMD_HOLD_MS);
+    const heartbeat = this.aiLastCmd !== '' && now - this.aiLastCmdAt >= AI_HEARTBEAT_MS;
+    if (this.aiLastCmd === '' || canChange || heartbeat) {
+      if (this.sendCarRaw(desired, true)) {
+        this.aiLastCmd = desired;
+        this.aiLastCmdAt = now;
+      } else {
+        this.aiDriveStop('AI 停止：命令发送失败', false);
+      }
+    }
+  }
+
   // ---------------- 状态/统计 ----------------
 
   private redraw(): void {
     this.updateAi();
+    if (this.pageIdx === 1) {
+      if (this.mapReady) {
+        this.drawMap();
+      }
+      return;
+    }
     if (this.pageIdx !== 0 || !this.ready) {
       return;
     }
@@ -2174,10 +3113,7 @@ struct Index {
       return '模型 · 三维环境感知';
     }
     if (this.pageIdx === 1) {
-      return '小车控制';
-    }
-    if (this.pageIdx === 2) {
-      return '摄像头';
+      return '小车控制 · 地图';
     }
     return '端侧 AI 分析';
   }
@@ -2383,6 +3319,34 @@ struct Index {
         .fontSize(12)
         .fontColor('#9db4d0')
 
+      Column({ space: 6 }) {
+        Row({ space: 10 }) {
+          Button(this.aiDriveOn ? '退出 AI 接管' : 'AI 接管')
+            .height(38)
+            .fontSize(13)
+            .backgroundColor(this.aiDriveOn ? '#7f2e2e' : '#1f4d8f')
+            .onClick(() => {
+              if (this.aiDriveOn) {
+                this.aiDriveStop('AI 退出：手动退出', true);
+              } else {
+                this.aiDriveStart();
+              }
+            })
+          Text('A*局部避障 · 手动优先')
+            .fontSize(11)
+            .fontColor('#8b949e')
+        }
+        Text(this.aiDriveStatus)
+          .fontSize(11)
+          .fontColor('#9db4d0')
+          .textAlign(TextAlign.Center)
+          .width('100%')
+      }
+      .width('92%')
+      .padding({ left: 8, right: 8, top: 8, bottom: 8 })
+      .backgroundColor('#141a22')
+      .borderRadius(8)
+
       Column({ space: 8 }) {
         Button('▲ 前进')
           .width(160)
@@ -2436,37 +3400,76 @@ struct Index {
   }
 
   @Builder
-  cameraPage() {
-    Column({ space: 12 }) {
-      Column() {
-        Text('CAM')
-          .fontSize(40)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#2b3646')
-        Text(this.camStatus)
-          .fontSize(12)
-          .fontColor('#8b949e')
-          .margin({ top: 8 })
+  mapPage() {
+    Column({ space: 7 }) {
+      Row() {
+        Text(this.mapSourceText)
+          .fontSize(11)
+          .fontColor('#6e7b8c')
+        Blank()
+        Text('清空地图')
+          .fontSize(11)
+          .fontColor('#4da3ff')
+          .padding({ left: 10, right: 4, top: 4, bottom: 4 })
+          .onClick(() => {
+            this.clearMap();
+          })
       }
-      .width('90%')
-      .layoutWeight(1)
-      .justifyContent(FlexAlign.Center)
-      .backgroundColor('#0b0e13')
-      .border({ width: 1, color: '#222a35', radius: 8 })
+      .width('92%')
 
-      Text(this.camFramesText)
-        .fontSize(11)
-        .fontColor('#6e7b8c')
+      Canvas(this.mapCtx)
+        .width('92%')
+        .layoutWeight(1)
+        .backgroundColor('#0b0e13')
+        .border({ width: 1, color: '#222a35', radius: 8 })
+        .onReady(() => {
+          this.mapReady = true;
+          this.redraw();
+        })
 
-      Text('规划：小车摄像头经 UDP 8899 推送 JPEG 帧；本页已预留接收端口并统计帧数，JPEG→PixelMap 显示待接入。')
-        .fontSize(11)
+      Text(this.mapInfoText)
+        .fontSize(12)
+        .fontColor('#c9d5e5')
+        .width('92%')
+        .textAlign(TextAlign.Start)
+
+      Text(this.mapLineText)
+        .fontSize(12)
+        .fontColor('#c9d5e5')
+        .width('92%')
+        .textAlign(TextAlign.Start)
+
+      Text('以小车为原点的局部地图（无全局定位）；0°=左、90°=前、180°=右；数据来自现有 UDP 8888 JSON 帧。')
+        .fontSize(10)
         .fontColor('#6e7b8c')
-        .textAlign(TextAlign.Center)
-        .padding({ left: 24, right: 24 })
+        .width('92%')
+        .textAlign(TextAlign.Start)
     }
     .width('100%')
     .height('100%')
-    .padding({ top: 12, bottom: 12 })
+    .padding({ top: 10, bottom: 10 })
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
+  vehiclePage() {
+    Row({ space: 6 }) {
+      Column() {
+        this.mapPage()
+      }
+      .layoutWeight(3)
+      .height('100%')
+
+      Column() {
+        this.carPage()
+      }
+      .layoutWeight(2)
+      .height('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 8, right: 8, top: 4, bottom: 6 })
+    .alignItems(VerticalAlign.Top)
   }
 
   @Builder
@@ -2689,9 +3692,9 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor('#ffffff')
         Blank()
-        Text(this.status)
+        Text(this.aiDriveOn ? 'AI 接管中' : this.status)
           .fontSize(11)
-          .fontColor('#9db4d0')
+          .fontColor(this.aiDriveOn ? '#ffb454' : '#9db4d0')
       }
       .width('100%')
       .padding({ left: 14, right: 14, top: 8, bottom: 4 })
@@ -2700,9 +3703,7 @@ struct Index {
         if (this.pageIdx === 0) {
           this.modelPage()
         } else if (this.pageIdx === 1) {
-          this.carPage()
-        } else if (this.pageIdx === 2) {
-          this.cameraPage()
+          this.vehiclePage()
         } else {
           this.aiPage()
         }
@@ -2720,6 +3721,9 @@ struct Index {
             .layoutWeight(1)
             .padding({ top: 9, bottom: 9 })
             .onClick(() => {
+              if (i !== this.pageIdx) {
+                this.mapReady = false;
+              }
               this.pageIdx = i;
               if (i === 0) {
                 this.ready = false;
