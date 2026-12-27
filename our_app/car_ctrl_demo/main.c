@@ -122,9 +122,15 @@ static void servo_pulse(unsigned int high_us)
     hi_udelay(20000 - high_us);
 }
 
+/* 舵机角度映射（满行程 0.5~2.5ms 对应 0~180）：
+ * 实物转向与地图约定相反，命令取 180-deg 镜像，
+ * 使日志/地图角度 0=小车左、90=正前、180=小车右。 */
 static void servo_hold(int deg, int hold_ms)
 {
-    unsigned int us = (unsigned int)(500 + deg * 2000 / 180);
+    int cmd_deg = 180 - deg;
+    if (cmd_deg < 0) cmd_deg = 0;
+    if (cmd_deg > 180) cmd_deg = 180;
+    unsigned int us = (unsigned int)(500 + cmd_deg * 2000 / 180);
     unsigned long t0 = (unsigned long)hi_get_us();
     unsigned long dur = (unsigned long)hold_ms * 1000UL;
 
