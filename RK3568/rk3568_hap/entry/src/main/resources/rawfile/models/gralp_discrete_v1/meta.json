@@ -1,0 +1,44 @@
+{
+  "model_version": "gralp_discrete_v1",
+  "feature_version": "obs35-v1",
+  "input_dim": 35,
+  "action_names": [
+    "forward",
+    "left",
+    "right",
+    "stop"
+  ],
+  "action_commands": [
+    "0",
+    "2",
+    "3",
+    "4"
+  ],
+  "ray_max_cm": 300,
+  "goal_dist_max_cm": 150,
+  "confidence_threshold": 0.5,
+  "weights_sha256": "15c5faf168b51f43aa58147f5ce94698fd0225c1a517da4bf978f617356f41b7",
+  "weights_fingerprint": 362627047,
+  "layer_shapes": [
+    [
+      35,
+      128
+    ],
+    [
+      128,
+      128
+    ],
+    [
+      128,
+      4
+    ]
+  ],
+  "training": {
+    "method": "bc",
+    "dataset": "sim_astar_v1",
+    "seed": 0,
+    "ckpt": "model.pt"
+  },
+  "exported_at": "2026-12-27 21:28:28",
+  "notes": "obs35-v1: 13 rays + 13 valid + goal sin/cos/dist + prev action one-hot(0/2/3/4) + prev_age + map_age; actions 0/2/3/4 (never 1)."
+}
